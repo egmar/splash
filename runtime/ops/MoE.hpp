@@ -228,6 +228,7 @@ struct MoeScratch;
 struct MoeBuffers;
 class MoePlan;
 class MoeExpertStream;
+class AneMoe;
 
 // The weights of one sparse MoE block, which the loaded model owns. The
 // router is a float segment in the format its checkpoint holds it (a GGUF's
@@ -348,6 +349,8 @@ struct MoeScratch final {
   metal::MetalBuffer expertSlots;
   metal::MetalBuffer groupedInput;
   metal::MetalBuffer expertIntermediate;
+  // A row per route, then the Neural Engine's region of MoeConfig::aneRows
+  // rows after them, which its join writes and its routes' route rows name.
   metal::MetalBuffer expertOutput;
   // The int8 passes' (MoeConfig::int8Passes): the chunk's input rows as int8
   // codes and their scales per 64 inputs, and the grouped rows' (the input's,
@@ -416,6 +419,10 @@ struct MoeConfig final {
   // each summing half of K (selectMoe).
   uint8_t gateUpPartitions = 1;
   uint8_t downPartitions = 1;
+  // The rows a Neural Engine split's join writes after the routes in each
+  // step's expert outputs, its region (ops::AneMoe::regionRows()); 0 without
+  // one, and the workspace holds no more than the routes'.
+  uint32_t aneRows = 0;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -446,6 +453,8 @@ public:
   [[nodiscard]] const MoeWorkspace &workspace() const noexcept {
     return workspace_;
   }
+  // The rows of the Neural Engine's region of the step's expert outputs.
+  [[nodiscard]] uint32_t aneRows() const noexcept { return config_.aneRows; }
 
 private:
   friend struct MoE;
@@ -508,24 +517,27 @@ struct MoE final {
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
-  // work (the gather but a narrow step's, MoePlan::narrow, the expert passes
-  // and the combine). A streamed block's runs the gather and the passes over
-  // the tiles of experts resident before the load beside it (addResident, as
-  // MoeExpertStream::addLoad's `beside`), the rest after it (addRouted); a
-  // resident block's runs all of it after the routing (addRouted). Steps
-  // that share a load (a prefill group's chunks,
-  // QwenTarget::addPrefillLayers) run their routings, one load of the union
-  // beside the first step's resident work, then each step's work through its
-  // combine before the next step's: they share the scratch their gathers and
-  // passes write, all but their routing. With `convolution` (a verify step's)
-  // the combine runs it on its rows (MoeCombineConvolution).
+  // work (the gather, the expert passes and the combine). A streamed block's
+  // runs the gather and the passes over the tiles of experts resident before
+  // the load beside it (addResident, as MoeExpertStream::addLoad's `beside`),
+  // the rest after it (addRouted); a resident block's runs all of it after
+  // the routing (addRouted). Steps that share a load (a prefill group's
+  // chunks, QwenTarget::addPrefillLayers) run their routings, one load of
+  // the union beside the first step's resident work, then each step's work
+  // through its combine before the next step's: they share the scratch their
+  // gathers and passes write, all but their routing. With `convolution` (a
+  // verify step's) the combine runs it on its rows (MoeCombineConvolution).
+  // With `ane` (a Neural Engine split) the block's routes that the engine
+  // holds are marked out of the selection before the grouping, and packed
+  // into its surfaces, whose evaluation the step signals; addRouted then
+  // joins them before the combine.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const BlockMoeWeights &weights, const MoePlan &plan);
+                         const BlockMoeWeights &weights, const MoePlan &plan, AneMoe *ane = nullptr);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
-                        const MoeCombineConvolution *convolution = nullptr);
+                        const MoeCombineConvolution *convolution = nullptr, AneMoe *ane = nullptr);
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into

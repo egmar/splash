@@ -1,7 +1,9 @@
 #pragma once
 
+#include "ops/AneMoe.hpp"
 #include "ops/Vision.hpp"
 #include "engine/AneFfnStartup.hpp"
+#include "engine/AneMoeStatus.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/Cache.hpp"
 #include "engine/CacheDirectory.hpp"
@@ -184,6 +186,11 @@ struct RuntimeResourcesConfig {
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
   AneFfnSetting aneFfn;
+  // The prefill MoE's Neural Engine split of a MoE target (ops::AneMoe):
+  // splash serve leaves it Auto, a dev tool gives the experts and rows. The
+  // resident copies take a group of the experts' packed rows a block
+  // (ops::AneMoe::plannedBytes).
+  AneMoeSetting aneMoe;
   // A relaunch's context (--relaunch-context): the context the server's
   // first engine served, which the server passes to its relaunches. The
   // relaunch decides the rest as that engine did, for --max-context or as
@@ -352,6 +359,11 @@ public:
   void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
   // The split as it stands now, for /status.
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
+  [[nodiscard]] AneMoeSnapshot aneMoeSnapshot() const;
+  // Keeps the routes the split's marks counted under its calibration key, for
+  // the next start's plan: at each idle release, which a server reaches, and
+  // once more when it ends.
+  void rememberMoeLoads() noexcept;
   // The streamed PLE table's store (--ple-memory), if the model has one.
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   // The streamed routed experts' store (--expert-memory), if the model has one.
@@ -389,7 +401,9 @@ private:
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+                   AneFfnStart aneFfn, std::unique_ptr<ops::AneMoe> aneMoe, std::string aneMoeKey,
+                   std::string aneMoeOutcome, kv::Format kvFormat, std::string buildId,
+                   std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
                    model::VerifyRows verifyRows);
@@ -420,6 +434,12 @@ private:
   std::unique_ptr<KvPool> kvPool_;
   std::unique_ptr<engine::Cache> cache_;
   std::unique_ptr<ops::AneFfn> aneFfn_;
+  // The prefill MoE's split, built before the runtime whose step scratch its
+  // region sizes (model::moeBlocks, RuntimeContext::aneMoe).
+  std::unique_ptr<ops::AneMoe> aneMoe_;
+  // The key its marks' counts are kept under (ops::AneMoe::calibrationKey),
+  // and why the start took no split.
+  std::string aneMoeKey_, aneMoeOutcome_;
   // A spill-capable target's readers of its spilled KV; none for another.
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;

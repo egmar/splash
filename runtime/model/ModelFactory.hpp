@@ -131,6 +131,11 @@ struct RuntimeContext final {
   const ops::ExecutionPlans &operators;
   // The prefill FFN's Neural Engine split (engine::startAneFfn), if any.
   ops::AneFfn *aneFfn = nullptr;
+  // The prefill MoE's Neural Engine split, if any: it holds its blocks'
+  // hottest experts' int8 copies, and a command it takes leaves the GPU the
+  // rest of the block's routes (ops::AneMoe). Its region of the step's expert
+  // outputs is in the geometry (QwenTargetGeometry::aneMoeRows).
+  ops::AneMoe *aneMoe = nullptr;
   // The readers of a spill-capable target's spilled K/V, both or neither:
   // the hot block cache its verifies resolve through, and the stream of its
   // prefills' history (StreamedParts::kv).
@@ -206,6 +211,15 @@ loadModel(metal::MetalBackend &backend,
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
 // for another target.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+// The MoE blocks of a target (`qwenMoeBlock`) in weight-layer order, and the
+// shape their plans take: what the prefill MoE's Neural Engine split
+// (ops::AneMoe) requantizes its hottest experts of. Empty for a target whose
+// layers are dense or whose experts stream.
+struct MoeBlocks final {
+  std::vector<const ops::BlockMoeWeights *> blocks;
+  ops::MoeShape shape;
+};
+[[nodiscard]] MoeBlocks moeBlocks(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: on the dense FFN's
 // buffers of a full chunk and the hidden rows layers alternate between.
 void withPrefillArena(
@@ -233,10 +247,11 @@ struct StreamedParts final {
 plannedRuntimeMemory(const LoadedModel &model,
                      const ops::ExecutionPlans &operators,
                      kv::Format kvFormat, ops::GdnStateFormat stateFormat, StreamedParts parts,
-                     uint32_t lanes = ExecutionLimits::defaultLanes);
+                     uint32_t lanes = ExecutionLimits::defaultLanes, uint32_t aneMoeRows = 0);
 // Those of a model of `descriptor` whose target's files give `target`
 // (plannedTargetGeometry) with `parts` streaming, before it loads: they plan
 // the stores of every part that may stream (engine::planStreamedMemory).
+// `aneMoeRows` is the prefill MoE's Neural Engine region (QwenTargetGeometry).
 [[nodiscard]] ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor,
                                                    const QwenTargetGeometry &target,
                                                    const ops::ExecutionPlans &operators, kv::Format kvFormat,

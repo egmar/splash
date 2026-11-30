@@ -190,6 +190,7 @@ def run_benchmark(
         str(model_root),
         "--samples",
         str(samples),
+        "--json",
         "--scenario",
         ",".join(scenarios),
         "--progress",

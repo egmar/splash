@@ -234,6 +234,11 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.idleReleaseSeconds = arguments.idleReleaseSeconds;
   config.resources.aneFfn.enabled = arguments.neuralEngine;
   config.resources.aneFfn.recalibrate = arguments.recalibrateAne;
+  // --ane off turns every split off, the MoE one included (splash serve
+  // --disable-ane); --ane-moe says whether the MoE split may run.
+  config.resources.aneMoe = engine::AneMoeSetting::fromGiven(
+      arguments.neuralEngine ? arguments.neuralEngineMoe : std::optional<bool>{false}, arguments.aneMoeCopies,
+      arguments.aneMoeRows);
   config.resources.relaunchContext = arguments.relaunchContext;
   config.resources.pleMemory = arguments.pleMemory;
   config.resources.expertMemory = arguments.expertMemory;

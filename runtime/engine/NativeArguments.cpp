@@ -185,6 +185,20 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");
       result.recalibrateAne = true;
+    } else if (option == "--ane-moe") {
+      if (value != "on" && value != "off" && value != "auto")
+        throw UsageError("--ane-moe requires on, off or auto");
+      if (value != "auto") result.neuralEngineMoe = value == "on";
+    } else if (option == "--ane-moe-experts") {
+      uint64_t experts = 0;
+      if (!parsePositive(value, experts) || experts > 512)
+        throw UsageError("--ane-moe-experts requires an integer in [1, 512]");
+      result.aneMoeCopies = static_cast<uint32_t>(experts);
+    } else if (option == "--ane-moe-capacity") {
+      uint64_t capacity = 0;
+      if (!parsePositive(value, capacity) || capacity > 8192 || capacity % 32)
+        throw UsageError("--ane-moe-capacity requires whole quanta of 32 rows, at most 8192");
+      result.aneMoeRows = static_cast<uint32_t>(capacity);
     } else if (option == "--activations") {
       if (value != "auto" && value != "bf16")
         throw UsageError("--activations requires auto or bf16");

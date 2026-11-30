@@ -956,6 +956,45 @@ SERVE_OPTIONS = (
         needs="dense_ffn",
     ),
     ServeOption(
+        "--disable-ane-moe",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="prefill a mixture of experts' routed experts on the GPU alone "
+            "(default: the Neural Engine holds each block's most-routed experts "
+            "on a Mac of 32 GB or more)",
+        ),
+        engine=EngineArgument("--ane-moe", text=_spelled("off")),
+        needs="experts",
+    ),
+    ServeOption(
+        "--ane-moe-experts",
+        "requests",
+        dict(
+            type=int,
+            default=None,
+            metavar="COUNT",
+            help="the experts each MoE block keeps on the Neural Engine, 1 to "
+            "512 (default: 8 on a Mac of 32 GB or more)",
+        ),
+        engine=EngineArgument("--ane-moe-experts", text=str),
+        needs="experts",
+    ),
+    ServeOption(
+        "--ane-moe-capacity",
+        "requests",
+        dict(
+            type=int,
+            default=None,
+            metavar="ROWS",
+            help="the packed rows each of those experts holds, whole quanta of "
+            "32 rows up to 8,192 (default: 1,024)",
+        ),
+        engine=EngineArgument("--ane-moe-capacity", text=str),
+        needs="experts",
+    ),
+    ServeOption(
         "--recalibrate-ane",
         "requests",
         dict(
@@ -1048,6 +1087,18 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.ane_moe_experts is not None and args.ane_moe_capacity is None:
+        parser.error("--ane-moe-experts needs --ane-moe-capacity")
+    if args.ane_moe_capacity is not None and args.ane_moe_experts is None:
+        parser.error("--ane-moe-capacity needs --ane-moe-experts")
+    if args.ane_moe_experts is not None and not 1 <= args.ane_moe_experts <= 512:
+        parser.error("--ane-moe-experts takes 1 to 512")
+    if args.ane_moe_capacity is not None and (
+        args.ane_moe_capacity % 32 or not 32 <= args.ane_moe_capacity <= 8192
+    ):
+        parser.error("--ane-moe-capacity takes whole quanta of 32 rows, 32 to 8,192")
+    if (args.ane_moe_experts is not None or args.ane_moe_capacity is not None) and args.disable_ane_moe:
+        parser.error("--ane-moe-experts and --ane-moe-capacity need the Neural Engine --disable-ane-moe turns off")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

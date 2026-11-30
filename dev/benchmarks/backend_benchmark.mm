@@ -32,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #ifndef SPLASH_BUILD_ID
@@ -659,6 +660,9 @@ runDecodeThroughput(engine::Engine &engine, Driver &driver,
     request.maxNewTokens = 64;
     request.sampling.temperature = 0.0F;
     request.sampling.topP = 1.0F;
+    // Lanes must not stop at an end-of-sequence token, or the batch would
+    // thin out before 64 tokens and no longer decode at the requested width.
+    request.flags = RequestIgnoreEndOfSequence;
     request.deadlineMilliseconds =
         milliseconds(began + std::chrono::hours(2));
     requestIds.push_back(request.id);
@@ -902,6 +906,15 @@ double parseAneFfnShare(std::string_view value) {
   return share;
 }
 
+// A count an option takes: --ane-moe-experts and --ane-moe-capacity.
+uint32_t parseCount(std::string_view value, std::string_view option) {
+  uint32_t count = 0;
+  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), count);
+  if (error != std::errc{} || end != value.data() + value.size() || !count)
+    throw std::invalid_argument(std::string(option) + " takes a count of one or more");
+  return count;
+}
+
 double median(std::vector<double> values) {
   if (values.empty())
     throw std::invalid_argument("cannot take the median of no samples");
@@ -1037,10 +1050,12 @@ int main(int argc, char **argv) {
       std::cerr << "usage: backend-benchmark METALLIB MODEL_ROOT "
                    "[--samples COUNT] [--progress PATH] "
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
-                   "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
+                   "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] "
+                   "[--ane-moe-experts COUNT --ane-moe-capacity ROWS] [--max-context TOKENS] "
                    "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
-                   "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
+                   "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH] "
+                   "[--json] [--verbose]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
                    "(default: decode,partial,context)\n"
                    "  SHARE: the prefill FFN's Neural Engine share in [0, 1) "
@@ -1061,6 +1076,8 @@ int main(int argc, char **argv) {
                    "prefixes it scores (default: its own greedy transcripts')\n"
                    "  LANES: the score requests the logits scenario runs at once "
                    "(default: 1)\n"
+                   "  --json: write the run's JSON on stdout (the table goes to stderr either way)\n"
+                   "  --verbose: print each measurement as it is taken\n"
                    "  --logits-cache: keep leaves the cache between score requests, so that "
                    "a prefix that extends an earlier one resumes from its KV as a "
                    "conversation's next turn does (default: evict, each cold)\n"
@@ -1080,6 +1097,7 @@ int main(int argc, char **argv) {
     std::optional<std::filesystem::path> progressPath;
     std::optional<double> aneFfnShare;
     std::optional<uint32_t> aneFfnMinimumRows;
+    std::optional<uint32_t> aneMoeExperts, aneMoeCapacity;
     bool recalibrateAne = false;
     std::vector<uint32_t> contextLengths{2048, 10000, 50000, 128000};
     uint32_t maxContext = 0;
@@ -1090,53 +1108,74 @@ int main(int argc, char **argv) {
     uint32_t logitsWidth = 1;
     bool logitsKeepCache = false;
     bool logitsOptions = false;
-    for (int index = 3; index < argc; index += 2) {
-      if (index + 1 >= argc)
+    // The options that take no value are taken out first, so the rest pair up
+    // as before. --json writes the run's JSON on stdout (nothing else does),
+    // and --verbose prints each measurement as it is taken.
+    std::vector<std::string_view> options;
+    bool jsonOutput = false, verbose = false;
+    for (int index = 3; index < argc; ++index) {
+      const std::string_view argument(argv[index]);
+      if (argument == "--json")
+        jsonOutput = true;
+      else if (argument == "--verbose")
+        verbose = true;
+      else
+        options.push_back(argument);
+    }
+    for (size_t argument = 0; argument < options.size(); argument += 2) {
+      if (argument + 1 >= options.size())
         throw std::invalid_argument("benchmark option requires a value");
-      const std::string_view option(argv[index]);
+      const std::string_view option = options[argument];
       if (option == "--samples") {
-        samples = parseSamples(argv[index + 1]);
+        samples = parseSamples(options[argument + 1]);
       } else if (option == "--progress") {
-        progressPath = std::filesystem::path(argv[index + 1]);
+        progressPath = std::filesystem::path(options[argument + 1]);
       } else if (option == "--scenario") {
-        selected = parseScenarios(argv[index + 1]);
+        selected = parseScenarios(options[argument + 1]);
       } else if (option == "--ane-ffn-share") {
-        aneFfnShare = parseAneFfnShare(argv[index + 1]);
+        aneFfnShare = parseAneFfnShare(options[argument + 1]);
       } else if (option == "--ane-calibration") {
-        if (std::string_view(argv[index + 1]) != "again")
+        if (std::string_view(options[argument + 1]) != "again")
           throw std::invalid_argument("--ane-calibration takes again");
         recalibrateAne = true;
       } else if (option == "--ane-ffn-minimum-rows") {
-        aneFfnMinimumRows = parseAneFfnMinimumRows(argv[index + 1]);
+        aneFfnMinimumRows = parseAneFfnMinimumRows(options[argument + 1]);
+      } else if (option == "--ane-moe-experts") {
+        aneMoeExperts = parseCount(options[argument + 1], "--ane-moe-experts");
+      } else if (option == "--ane-moe-capacity") {
+        aneMoeCapacity = parseCount(options[argument + 1], "--ane-moe-capacity");
+        if (*aneMoeCapacity % ops::AneMoe::kCapacityQuantum)
+          throw std::invalid_argument("--ane-moe-capacity takes whole quanta of " +
+                                      std::to_string(ops::AneMoe::kCapacityQuantum) + " rows");
       } else if (option == "--max-context") {
-        maxContext = parseMaxContext(argv[index + 1]);
+        maxContext = parseMaxContext(options[argument + 1]);
       } else if (option == "--activations") {
-        int8Activations = parseInt8Activations(argv[index + 1]);
+        int8Activations = parseInt8Activations(options[argument + 1]);
       } else if (option == "--weights") {
-        weights = parseWeights(argv[index + 1]);
+        weights = parseWeights(options[argument + 1]);
       } else if (option == "--verify-rows") {
-        const std::string_view value(argv[index + 1]);
+        const std::string_view value(options[argument + 1]);
         if (value != "all" && value != "auto")
           throw std::invalid_argument("--verify-rows takes all or auto");
         verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
       } else if (option == "--context-lengths") {
-        contextLengths = parseContextLengths(argv[index + 1]);
+        contextLengths = parseContextLengths(options[argument + 1]);
       } else if (option == "--short-idle") {
-        shortIdleSeconds = parseShortIdle(argv[index + 1]);
+        shortIdleSeconds = parseShortIdle(options[argument + 1]);
       } else if (option == "--prompts") {
-        promptsPath = std::filesystem::path(argv[index + 1]);
+        promptsPath = std::filesystem::path(options[argument + 1]);
       } else if (option == "--logits") {
-        logitsDirectory = std::filesystem::path(argv[index + 1]);
+        logitsDirectory = std::filesystem::path(options[argument + 1]);
       } else if (option == "--logits-from") {
-        logitsFrom = std::filesystem::path(argv[index + 1]);
+        logitsFrom = std::filesystem::path(options[argument + 1]);
         logitsOptions = true;
       } else if (option == "--logits-width") {
-        logitsWidth = parseSamples(argv[index + 1]);
+        logitsWidth = parseSamples(options[argument + 1]);
         logitsOptions = true;
         if (logitsWidth > model::ExecutionLimits::maximumBatchWidth)
           throw std::invalid_argument("--logits-width exceeds the batch width");
       } else if (option == "--logits-cache") {
-        const std::string_view value(argv[index + 1]);
+        const std::string_view value(options[argument + 1]);
         if (value != "evict" && value != "keep")
           throw std::invalid_argument("--logits-cache takes evict or keep");
         logitsKeepCache = value == "keep";
@@ -1145,6 +1184,9 @@ int main(int argc, char **argv) {
         throw std::invalid_argument("unknown benchmark option");
       }
     }
+    // The run's JSON goes to stdout only when asked for (--json); nothing else
+    // writes there, so a stream that cannot write is the quiet.
+    if (!jsonOutput) std::cout.setstate(std::ios::failbit);
     if (selected.logits != logitsDirectory.has_value())
       throw std::invalid_argument("the logits scenario and --logits go together");
     if (logitsOptions && !logitsDirectory)
@@ -1159,6 +1201,13 @@ int main(int argc, char **argv) {
     config.model = model::servedFor(model::inspectModelRoot(config.modelRoot), maxContext);
     config.buildId = SPLASH_BUILD_ID;
     config.aneFfn = engine::AneFfnSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
+    // The MoE split takes both settings or neither (ops::AneMoe's plan).
+    if (aneMoeExperts.has_value() != aneMoeCapacity.has_value())
+      throw std::invalid_argument("--ane-moe-experts and --ane-moe-capacity go together");
+    // The benchmark takes the split only when its options give it.
+    config.aneMoe = aneMoeExperts && aneMoeCapacity
+                        ? engine::AneMoeSetting::fromGiven(std::nullopt, aneMoeExperts, aneMoeCapacity)
+                        : engine::AneMoeSetting{};
     config.aneFfn.recalibrate = recalibrateAne;
     config.int8Activations = int8Activations;
     config.weights = weights;
@@ -1339,6 +1388,26 @@ int main(int argc, char **argv) {
     // The rolling request, a length's longest, appends this many tokens.
     constexpr uint32_t rollingSuffixTokens = 256;
     std::vector<Measurement> measurements;
+    // Each measurement as it is known, so a run that takes tens of minutes
+    // reads as it goes; the table at the end repeats them with the plan's
+    // numbers, which are not known until it finishes.
+    bool announced = false;
+    const auto record = [&](Measurement measurement) {
+      if (verbose) {
+        if (!announced) {
+          std::fprintf(stderr, "\nmeasurements as they come (prefill GPU ms, tokens/s):\n");
+          announced = true;
+        }
+        const double perSecond = measurement.prefillGpuMilliseconds > 0.0
+                                     ? 1000.0 * measurement.promptTokens / measurement.prefillGpuMilliseconds
+                                     : 0.0;
+        std::fprintf(stderr, "  %-20s %7u %9.0f %8.0f  ttft %8.0f  %s\n", measurement.scenario.c_str(),
+                     measurement.promptTokens, measurement.prefillGpuMilliseconds, perSecond,
+                     measurement.ttftMilliseconds, measurement.cacheStatus.c_str());
+        std::fflush(stderr);
+      }
+      measurements.push_back(std::move(measurement));
+    };
     // Lengths the memory plan cannot hold, on a Mac with less memory.
     std::vector<uint32_t> skippedLengths;
     for (uint32_t length : selected.context || selected.exact
@@ -1396,9 +1465,9 @@ int main(int argc, char **argv) {
             exactResult.coldOutputMatch = coldResult.outputTokens == exactResult.outputTokens;
             if (exactResult.ttftMilliseconds * 2 >= coldResult.ttftMilliseconds)
               performanceFailures.push_back("repeated exact TTFT did not improve twofold");
-            measurements.push_back(std::move(exactResult));
+            record(std::move(exactResult));
           }
-          measurements.push_back(std::move(coldResult));
+          record(std::move(coldResult));
           continue;
         }
         // An agent turn appends the previous answer and a new message. The
@@ -1473,13 +1542,13 @@ int main(int argc, char **argv) {
               std::to_string(sample) +
               " did not improve TTFT by at least two times");
         }
-        measurements.push_back(std::move(coldResult));
-        measurements.push_back(std::move(exactResult));
-        measurements.push_back(std::move(rollingResult));
-        measurements.push_back(std::move(rollingCold));
-        measurements.push_back(std::move(answerResult));
-        measurements.push_back(std::move(continuationResult));
-        measurements.push_back(std::move(continuationCold));
+        record(std::move(coldResult));
+        record(std::move(exactResult));
+        record(std::move(rollingResult));
+        record(std::move(rollingCold));
+        record(std::move(answerResult));
+        record(std::move(continuationResult));
+        record(std::move(continuationCold));
       }
     }
 
@@ -1528,9 +1597,9 @@ int main(int argc, char **argv) {
               std::to_string(expectedPartialRows));
         }
         partialHit.coldOutputMatch = partialCold.outputTokens == partialHit.outputTokens;
-        measurements.push_back(std::move(partialCold));
-        measurements.push_back(std::move(partialSeed));
-        measurements.push_back(std::move(partialHit));
+        record(std::move(partialCold));
+        record(std::move(partialSeed));
+        record(std::move(partialHit));
       }
     }
 
@@ -1569,7 +1638,7 @@ int main(int argc, char **argv) {
             if (result.cacheStatus != "prefix_hit" || result.matchedTokens != context)
               throw std::runtime_error("resume of " + std::to_string(suffix + 1) + " rows matched " +
                                        std::to_string(result.matchedTokens) + " tokens: " + result.cacheStatus);
-            measurements.push_back(std::move(result));
+            record(std::move(result));
           }
       }
     }
@@ -1592,7 +1661,7 @@ int main(int argc, char **argv) {
           if (result.cacheStatus != "miss")
             throw std::runtime_error("short prompt of a " + std::to_string(rows) +
                                      "-row chunk was not a cold miss: " + result.cacheStatus);
-          measurements.push_back(std::move(result));
+          record(std::move(result));
         }
       }
     }
@@ -1619,7 +1688,7 @@ int main(int argc, char **argv) {
           if (result.cacheStatus != "miss")
             throw std::runtime_error("transcript request " + std::to_string(index) +
                                      " was not a cold miss: " + result.cacheStatus);
-          measurements.push_back(std::move(result));
+          record(std::move(result));
         }
       }
     }
@@ -1638,10 +1707,10 @@ int main(int argc, char **argv) {
       } else {
         for (const std::span<const uint32_t> question : prompts.transcripts) {
           evictAllCache(resources->cache());
-          const Measurement answer =
-              runRequest(engine, driver, *executor, events, progress.get(), requestId++, "logits_answer", 0,
-                         std::vector<uint32_t>(question.begin(), question.end()), kAnswerTokens);
-          std::vector<uint32_t> &sequence = dump.sequences.emplace_back(question.begin(), question.end());
+          const std::vector<uint32_t> tokens(question.begin(), question.end());
+          const Measurement answer = runRequest(engine, driver, *executor, events, progress.get(), requestId++,
+                                                "logits_answer", 0, tokens, kAnswerTokens);
+          std::vector<uint32_t> &sequence = dump.sequences.emplace_back(tokens);
           sequence.insert(sequence.end(), answer.outputTokens.begin(), answer.outputTokens.end());
         }
         // Prefix by prefix across the sequences, so a group of score requests
@@ -1755,11 +1824,11 @@ int main(int argc, char **argv) {
       }
       lazyChainEnd.coldOutputMatch = lazySeed.outputTokens == lazyChainEnd.outputTokens;
       lazyRepeat.coldOutputMatch = lazySeed.outputTokens == lazyRepeat.outputTokens;
-      measurements.push_back(std::move(lazySeed));
-      measurements.push_back(std::move(lazyChainEnd));
-      measurements.push_back(std::move(lazyRepeat));
-      measurements.push_back(std::move(lazyMaterialize));
-      measurements.push_back(std::move(lazyReuse));
+      record(std::move(lazySeed));
+      record(std::move(lazyChainEnd));
+      record(std::move(lazyRepeat));
+      record(std::move(lazyMaterialize));
+      record(std::move(lazyReuse));
     }
 
     // Shortest form that reads back as the same share.
@@ -1836,6 +1905,41 @@ int main(int argc, char **argv) {
     // it, and the one its memory plan holds without the Neural Engine split,
     // and its elastic state/KV budget and the split's.
     const engine::EngineMemoryBreakdown &plan = resources->memoryPlan().breakdown();
+    // The run as a table on stderr, so it can be read without the JSON that
+    // stdout carries: prefill GPU milliseconds and tokens a second, the first
+    // token, and what the plan holds (the split's bytes, the context).
+    if (plan.aneFfnBytes)
+      std::fprintf(stderr, "\nprefill (GPU ms, tokens/s): split %llu MiB, context %u tokens\n",
+                   static_cast<unsigned long long>(plan.aneFfnBytes / (1 << 20)), engineConfig.maxContext);
+    else
+      std::fprintf(stderr, "\nprefill (GPU ms, tokens/s): no split, context %u tokens\n", engineConfig.maxContext);
+    std::fprintf(stderr, "  %-20s %7s %9s %8s %9s %-10s\n", "scenario", "tokens", "prefill", "tok/s", "ttft",
+                 "cache");
+    for (const Measurement &measurement : measurements) {
+      const double perSecond = measurement.prefillGpuMilliseconds > 0.0
+                                   ? 1000.0 * measurement.promptTokens / measurement.prefillGpuMilliseconds
+                                   : 0.0;
+      std::fprintf(stderr, "  %-20s %7u %9.0f %8.0f %9.0f %-10s\n", measurement.scenario.c_str(),
+                   measurement.promptTokens, measurement.prefillGpuMilliseconds, perSecond,
+                   measurement.ttftMilliseconds, measurement.cacheStatus.c_str());
+    }
+    // What the split did, not just what it was given: its commands, their
+    // evaluations, and the routes it held of every route they routed.
+    const engine::AneMoeSnapshot moe = resources->aneMoeSnapshot();
+    if (moe.state != engine::AneMoeSnapshot::State::Off) {
+      if (moe.routes)
+        std::fprintf(stderr, "Neural Engine MoE split: %llu commands, %llu evaluations, %llu of %llu routes (%.1f%%)\n",
+                     static_cast<unsigned long long>(moe.commands), static_cast<unsigned long long>(moe.evaluations),
+                     static_cast<unsigned long long>(moe.taken), static_cast<unsigned long long>(moe.routes),
+                     100.0 * static_cast<double>(moe.taken) / static_cast<double>(moe.routes));
+      else
+        std::fprintf(stderr, "Neural Engine MoE split: %llu commands, %llu evaluations, no routes yet\n",
+                     static_cast<unsigned long long>(moe.commands), static_cast<unsigned long long>(moe.evaluations));
+    }
+    std::fprintf(stderr, "decode warmup (GPU ms, 1..%zu lanes):", decodeWarmupGpu.size());
+    for (const double milliseconds : decodeWarmupGpu)
+      std::fprintf(stderr, " %.0f", milliseconds);
+    std::fprintf(stderr, "\n\n");
     std::cout << "]},\"max_context_tokens\":" << engineConfig.maxContext
               << ",\"no_ane_context_tokens\":" << resources->aneFfnOutcome().contextWithout
               << ",\"dynamic_budget_bytes\":" << plan.dynamicBudgetBytes

@@ -390,8 +390,15 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # that creates the decode pipelines of the lane counts memory kept from their
 # warmup, with no step run, so that such a count's first cycle compiles
 # nothing while its requests wait (Bootstrap.mm, RuntimeModel::
-# prepareDecodeBatch).
-ENGINE_LINE_BUDGET = 35_122
+# prepareDecodeBatch). 35,400 adds 278 over 1.7.4's 35,122 for the prefill
+# MoE's Neural Engine split: its blocks and plan and the bytes it sets aside
+# in the memory plan, its log line and memory audit, the route counts its
+# marks keep for the next start and the residents a start picks from the
+# router's selection bias, its snapshot in /status, the split a serve start
+# picks for itself (its setting, --ane-moe flags and plan policy, and the
+# program and counts it releases at idle), and its rows in each step's
+# expert outputs (ops::AneMoe).
+ENGINE_LINE_BUDGET = 35_400
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

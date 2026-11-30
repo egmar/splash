@@ -637,6 +637,11 @@ extension LaunchOption {
             help: "Reads long prompts faster on models that can use it.",
             section: .requests, kind: .toggle(on: false)),
         LaunchOption(
+            flag: "--disable-ane-moe", title: "Neural Engine for expert routing",
+            help: "The routed experts of a mixture-of-experts model’s long prompts partly run on the Neural Engine, which holds each block’s most-routed experts. On by default on a Mac of 32 GB or more; off leaves every expert to the GPU.",
+            section: .requests, kind: .toggle(on: false),
+            requires: [Requirement("Needs Neural Engine for long prompts on.") { $0["--disable-ane"] != "true" }]),
+        LaunchOption(
             flag: "--recalibrate-ane", title: "Recalibrate Neural Engine",
             help: "Measures again at each start how much of a long prompt the Neural Engine reads, which makes the start longer. Turn it on if long prompts read slower than they should, start the model once, then turn it off.",
             section: .requests, kind: .toggle(on: true),

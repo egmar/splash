@@ -70,6 +70,11 @@ struct NativeArguments final {
   // taking this Mac's record (splash serve --recalibrate-ane,
   // AneFfnSetting::recalibrate).
   bool recalibrateAne = false;
+  // --ane-moe on|off and, for a dev tool, the experts each MoE block keeps and
+  // the packed rows each holds (splash serve --disable-ane-moe turns the split
+  // off; it is on where the Mac and the plan hold it, AneMoeSetting).
+  std::optional<bool> neuralEngineMoe;
+  std::optional<uint32_t> aneMoeCopies, aneMoeRows;
   // --ple-memory BYTES|auto|off and --expert-memory BYTES|auto|off: a
   // target's per-layer embedding (PLE) table through a row cache of BYTES and
   // a MoE target's routed experts through a store of BYTES, which

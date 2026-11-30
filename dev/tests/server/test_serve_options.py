@@ -124,6 +124,16 @@ OPTIONS = {
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
     ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
+    "--disable-ane-moe": ([(["--disable-ane-moe"], True)], []),
+    # The pair travels together: a start needs both to size the group.
+    "--ane-moe-experts": (
+        [(["--ane-moe-experts=8", "--ane-moe-capacity=1024"], 8)],
+        [["--ane-moe-experts=8"], ["--ane-moe-experts=0", "--ane-moe-capacity=1024"]],
+    ),
+    "--ane-moe-capacity": (
+        [(["--ane-moe-experts=8", "--ane-moe-capacity=1024"], 1024)],
+        [["--ane-moe-capacity=1024"], ["--ane-moe-experts=8", "--ane-moe-capacity=33"]],
+    ),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
@@ -402,8 +412,8 @@ class ServeOptionsTests(unittest.TestCase):
         # without the other: the effort of every request and the default
         # effort, and --recalibrate-ane and --disable-ane.
         for left_out in (
-            ("--default-reasoning-effort", "--disable-ane"),
-            ("--reasoning-effort", "--recalibrate-ane"),
+            ("--default-reasoning-effort", "--disable-ane", "--disable-ane-moe"),
+            ("--reasoning-effort", "--recalibrate-ane", "--disable-ane-moe"),
         ):
             with self.subTest(left_out=left_out):
                 self.forward_all_but(left_out)

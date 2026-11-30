@@ -10,6 +10,7 @@
 #include "model/ExpertStore.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "ops/AneMoe.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/KvSlotFormat.hpp"
@@ -661,7 +662,8 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<model::QwenStateStorage> stateStorage,
     std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+    AneFfnStart aneFfn, std::unique_ptr<ops::AneMoe> aneMoe, std::string aneMoeKey, std::string aneMoeOutcome,
+    kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
     model::VerifyRows verifyRows)
@@ -674,18 +676,37 @@ RuntimeResources::RuntimeResources(
       kvPages_(std::move(kvPages)),
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
-      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
+      cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)), aneMoe_(std::move(aneMoe)),
+      aneMoeKey_(std::move(aneMoeKey)), aneMoeOutcome_(std::move(aneMoeOutcome)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       // The split serves from the start or once set up (finishAneFfn), until
       // the engine ends.
       releasableMemory_({model_.images.get(), model_.expertStore()},
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
-                                                [this] {
-                                                  if (aneFfn_) aneFfn_->restore();
-                                                }}),
+                        ReleasableMemory::Split{
+                            [this] {
+                              // What the split's marks counted goes with the
+                              // idle, so a server killed later keeps it.
+                              rememberMoeLoads();
+                              const bool ffn = aneFfn_ && aneFfn_->release();
+                              const bool moe = aneMoe_ && aneMoe_->release();
+                              return ffn || moe;
+                            },
+                            [this] {
+                              if (aneFfn_) aneFfn_->restore();
+                              if (aneMoe_) aneMoe_->restore();
+                            }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
   if (aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) aneFfnPending_ = std::move(aneFfn);
+}
+
+void RuntimeResources::rememberMoeLoads() noexcept {
+  if (!aneMoe_ || aneMoeKey_.empty()) return;
+  const ops::AneMoe::Loads &loads = aneMoe_->loads();
+  bool seen = false;
+  for (const std::vector<uint64_t> &block : loads)
+    for (const uint64_t count : block) seen |= count != 0;
+  if (seen) static_cast<void>(ane::remember(aneMoeKey_, ops::AneMoe::encodeLoads(loads)));
 }
 
 void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime) {
@@ -731,6 +752,24 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
 
   const DeviceCapabilities &device = backend->capabilities();
+  // The prefill MoE's split, as the caller asked or as this Mac's memory
+  // allows: Auto holds a group of 8 experts of 1,024 rows on a Mac of 32 GB or
+  // more, and none on a smaller one, where the split was measured to buy
+  // 1.1-1.3x prefill for a sixth of the context it serves (AneMoeSetting).
+  constexpr uint64_t kAutoAneMoeBytes = uint64_t{32} << 30;
+  // What a start holds where it picks the group itself: eight copies of 1,024
+  // packed rows a block, which the 48 GB Mac measured at 42% of the routes and
+  // no context cost.
+  const AneMoeSetting kAneMoeDefault{AneMoeSetting::Mode::Given, 8, 1024};
+  // Whether this start picked the split itself, which is the one case where it
+  // leaves the split for a requested context.
+  const bool automaticAneMoe = config.aneMoe.mode == AneMoeSetting::Mode::Auto;
+  AneMoeSetting moeSetting = config.aneMoe;
+  if (moeSetting.mode == AneMoeSetting::Mode::On ||
+      (automaticAneMoe && device.physicalMemoryBytes >= kAutoAneMoeBytes))
+    moeSetting = kAneMoeDefault;
+  else if (moeSetting.mode != AneMoeSetting::Mode::Given)
+    moeSetting = AneMoeSetting{};
   if (auto error = device.validationError()) {
     throw RuntimeResourcesError(RuntimeResourceStage::CapabilityValidation,
                                 *error);
@@ -973,6 +1012,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
                                                  config.weights);
+    // The prefill MoE's split's region of each step's expert outputs, which
+    // its join writes (ops::AneMoe::regionRows), is the experts and packed
+    // rows the start asked for; the arenas the plan sizes hold it, and the
+    // split built below takes exactly these rows.
+    if (moeSetting.mode == AneMoeSetting::Mode::Given && moeSetting.rowsPerCopy % ops::AneMoe::kCapacityQuantum == 0)
+      plannedTarget.aneMoeRows = moeSetting.perBlock * moeSetting.rowsPerCopy;
     planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's
@@ -1006,10 +1051,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::ModelMemoryPlan modelMemoryPlan, spillModelMemoryPlan;
   const auto planRuntime = [&] {
     modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                  model::StreamedParts::loaded(loaded), lanes);
+                                                  model::StreamedParts::loaded(loaded), lanes,
+                                                  plannedTarget.aneMoeRows);
     if (kvMaySpill)
       spillModelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat, config.stateFormat,
-                                                         model::StreamedParts::loaded(loaded, true), lanes);
+                                                         model::StreamedParts::loaded(loaded, true), lanes,
+                                                         plannedTarget.aneMoeRows);
   };
   // Loads the model as loadOptions says, `again` where a store the plan sized
   // is laid out again (below), and plans its runtime memory as it loaded.
@@ -1115,8 +1162,81 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     return {std::nullopt, std::move(status)};
   };
-  // The plan with the staging the tier keeps.
-  const auto planMemory = [&](uint64_t aneFfnBytes) { return planWith(stateStagingBytes, aneFfnBytes); };
+  // The prefill MoE's split: a MoE target's blocks, the experts each keeps
+  // on the engine and the packed rows each holds as the setting says, and the
+  // bytes its resident copies and scratch take, which the plan sets aside as
+  // the dense split's are.
+  const model::MoeBlocks moeSplit =
+      moeSetting.mode == AneMoeSetting::Mode::Given ? model::moeBlocks(loaded) : model::MoeBlocks{};
+  std::optional<ops::AneMoe::Plan> moePlan;
+  uint64_t aneMoeBytes = 0;
+  // The counts the runs before left, which plan this start's residents and
+  // carry on into this run's.
+  ops::AneMoe::Loads moeLoads;
+  std::string aneMoeKey, aneMoeOutcome;
+  if (!moeSplit.blocks.empty()) {
+    const std::vector<ops::MoeShape> shapes(moeSplit.blocks.size(), moeSplit.shape);
+    const ops::AneMoe::Selection selection{
+        .experts = moeSetting.perBlock,
+        .capacity = moeSetting.rowsPerCopy % ops::AneMoe::kCapacityQuantum ? 0 : moeSetting.rowsPerCopy};
+    if (selection.empty())
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
+                                  "the Neural Engine MoE split's capacity is not whole quanta of " +
+                                      std::to_string(ops::AneMoe::kCapacityQuantum) + " rows", {});
+    // The experiments kept for this Mac, build and model, from the runs
+    // before: the residents are the experts they saw most routes reach.
+    aneMoeKey = ops::AneMoe::calibrationKey(moeSplit.blocks, moeSplit.shape) + " device " +
+                backend->capabilities().deviceName + " macos " +
+                std::string([[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String) + " build " +
+                config.buildId;
+    if (const std::optional<std::string> line = ane::recall(aneMoeKey))
+      moeLoads = ops::AneMoe::parseLoads(*line, static_cast<uint32_t>(moeSplit.blocks.size()),
+                                         moeSplit.shape.experts)
+                     .value_or(ops::AneMoe::Loads{});
+    // Without counts this build has run yet, the router's selection bias is
+    // the only prior there is: it enters each expert's score in the selection,
+    // so the experts it favours are the ones the routes reach before any have
+    // been counted (experts 0-7 take 4.4% where the favoured ones take 15-25%).
+    ops::AneMoe::Loads prior = moeLoads;
+    if (prior.empty()) {
+      for (const ops::BlockMoeWeights *block : moeSplit.blocks) {
+        std::vector<uint64_t> counts(moeSplit.shape.experts, 0);
+        if (block->selectionBias && block->selectionBias.sizeBytes() >= uint64_t{moeSplit.shape.experts} *
+                                                                               sizeof(float) &&
+            block->selectionBias.contents()) {
+          const auto *bias = static_cast<const float *>(block->selectionBias.contents());
+          const float least = *std::min_element(bias, bias + moeSplit.shape.experts);
+          for (uint32_t expert = 0; expert < moeSplit.shape.experts; ++expert)
+            counts[expert] = static_cast<uint64_t>((double(bias[expert]) - least) * 1e6);
+        }
+        prior.push_back(std::move(counts));
+      }
+    }
+    const ops::AneMoe::Plan plan = ops::AneMoe::plan(shapes, prior, selection);
+    if (plan.rows() != plannedTarget.aneMoeRows)
+      throw std::logic_error("the Neural Engine MoE split's rows are not the arena's region");
+    aneMoeBytes = ops::AneMoe::plannedBytes(moeSplit.shape, plan, static_cast<uint32_t>(moeSplit.blocks.size()));
+    moePlan = plan;
+  }
+  // The plan with the staging the tier keeps, and both Neural Engine splits'
+  // bytes set aside.
+  const auto planMemory = [&](uint64_t aneFfnBytes) {
+    return planWith(stateStagingBytes, aneFfnBytes + aneMoeBytes);
+  };
+  // A split this Mac's memory allowed leaves where the plan holds a requested
+  // context without it and not with it: what a request asks to read comes
+  // first, and the log says so.
+  if (automaticAneMoe && moePlan && requestedContextTokens) {
+    const auto holds = [&](const EngineMemoryPlanResult &result) {
+      return result.plan && result.plan->maximumContextTokens() >= std::max<uint32_t>(1, requestedContextTokens);
+    };
+    if (!holds(planMemory(0)) && holds(planWith(stateStagingBytes, 0))) {
+      logLine("Neural Engine MoE split left off: the memory plan holds the ", requestedContextTokens,
+              "-token context without it");
+      moePlan.reset();
+      aneMoeBytes = 0;
+    }
+  }
 
   // The model's side of the split (startAneFfn).
   AneFfnModel splitModel;
@@ -1410,13 +1530,33 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           "base Metal allocation exceeds immutable hard budget");
     }
 
+    // The MoE split's resident copies, requantized and compiled here, before
+    // the runtime whose step scratch its region sizes. One that does not come
+    // up leaves the GPU the blocks' MoE.
+    std::unique_ptr<ops::AneMoe> aneMoe;
+    if (moePlan) {
+      try {
+        // The counts the runs before left carry on into this one's.
+        aneMoe = std::make_unique<ops::AneMoe>(*backend, moeSplit.blocks, moeSplit.shape, *moePlan, moeLoads,
+                                               config.cancelled);
+        logLine("Neural Engine MoE split: ", moePlan->experts, " experts of ", moePlan->capacity,
+                " packed rows a block, ", moeSplit.blocks.size(), " blocks, ",
+                std::fixed, std::setprecision(2), static_cast<double>(aneMoeBytes) / (1 << 20), " MiB planned, ",
+                static_cast<double>(aneMoe->allocatedBytes()) / (1 << 20), " MiB allocated.");
+      } catch (const std::exception &error) {
+        aneMoeOutcome = error.what();
+        logWarning("Neural Engine MoE split not taken: ", error.what());
+      }
+    }
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
-        std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(aneFfn), std::move(aneMoe), std::move(aneMoeKey), std::move(aneMoeOutcome), config.kvFormat,
+        config.buildId,
+        config.cancelled, std::move(blockCache), std::move(historyStream), config.kvSpillAlways,
+        config.verifyRows));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1439,6 +1579,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 }
 
 RuntimeResources::~RuntimeResources() {
+  // What the split's marks counted, for the next start's plan.
+  rememberMoeLoads();
   stopProbation();
   if (persistentCache_.directory) {
     for (const auto &file : persistentCache_.kv)
@@ -1574,7 +1716,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
   // A start's measured step costs stay beside the split's calibrations.
   const std::string key =
       model::stepCostsKey(model_, *kvPages_, *stateStorage_, operators_, *backend_, cacheIdentity_.buildId);
-  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), blockCache_.get(),
+  return {*backend_, model_, *kvPages_, *stateStorage_, operators_, aneFfn_.get(), aneMoe_.get(), blockCache_.get(),
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
@@ -1629,6 +1771,22 @@ AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
           served.milliseconds};
 }
 
+AneMoeSnapshot RuntimeResources::aneMoeSnapshot() const {
+  if (!aneMoe_) return {.reason = aneMoeOutcome_};
+  const ops::AneMoe::Served &served = aneMoe_->served();
+  return {aneMoe_->retired() ? AneMoeSnapshot::State::Stopped : AneMoeSnapshot::State::Split,
+          aneMoe_->retired() ? aneMoe_->reason() : std::string{},
+          aneMoe_->plan().experts,
+          aneMoe_->plan().capacity,
+          static_cast<uint32_t>(aneMoe_->plan().resident.size()),
+          aneMoe_->regionRows(),
+          aneMoe_->allocatedBytes(),
+          served.commands,
+          served.evaluations,
+          served.routes,
+          served.taken};
+}
+
 ActualMemoryReport RuntimeResources::actualMemoryReport(
     const model::ModelMemoryActual &modelMemory) const {
   ActualMemoryReport report;
@@ -1653,7 +1811,9 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     report.spilledKvTableBytes += staging.tableBytes;
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
-  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  // Both Neural Engine splits' own memory, which the plan sets aside as one
+  // quantity (planWith's aneFfnBytes); a model runs one of them.
+  report.aneFfnBytes = (aneFfn_ ? aneFfn_->allocatedBytes() : 0) + (aneMoe_ ? aneMoe_->allocatedBytes() : 0);
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // Optional warmup may end with a rolled-back allocation and no subsequent
   // command. Refresh the current counts after that rollback; peaks stay intact.

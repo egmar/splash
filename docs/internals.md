@@ -817,7 +817,11 @@ The rules:
    64-row passes (`ops::MoePlan` refuses them). The 16-core takes 128,
    where 64-row tiles took the 35B's prefill 1.5-2.5% longer and Inkling's
    1024- and 1536-row chunks no shorter: at 2048 rows on Inkling-2-Mini
-   alone. A row's result is the same bits on every tile. One
+   alone. A 16-core M4 Pro (Apple9, macOS 27.3) runs no 64-row tiles: at
+   Inkling-2-Mini's shape they took 1.10-1.16 times the 32-row tiles' time at
+   1024 to 2048 rows and 1.26-1.28 at 512, in IQ3_XXS and IQ2_S gate and up
+   with IQ4_NL down, so Apple9 keeps the 32-row tiles. A row's result is the
+   same bits on every tile. One
    plan per step serves every block, so its router follows rule 3 in the
    format of most blocks' routers
    (`ops::moeRouterFormat`). Every tile's grouped rows are the step's
@@ -1413,10 +1417,12 @@ On Apple10 and Apple11, which multiply int8 at twice their bf16 rate, a prefill 
 staged tile (more than 64 rows) of a projection whose quantized segments are all in formats the
 int8 tile decodes runs `LinearTile::GgufPrefillInt8` (`kernels/prefill/gguf_prefill_int8.metal`)
 instead of the bf16 tile (`ProjectionCalibration::prefillInt8`; Apple9, whose int8 matmul runs at
-0.9x its bf16 rate, never), with int8 activations on. Those formats are one list,
-`QUANT_PREFILL_INT8_FORMATS`, which compiles the tile's kernels and is the planner's rule
-(`quant_prefill_int8_format`): MLX affine 4-, 5- and 8-bit in groups of 64 (`af4g64`, `af5g64`,
-`af8g64`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
+0.9x its bf16 rate, never: on a 16-core M4 Pro, macOS 27.3, a 2048-row chunk's Q8_0 projections ran
+in 750 ms on the int8 tile against 754 on the bf16 tile, no faster), with int8 activations on.
+Those formats are one list, `QUANT_PREFILL_INT8_FORMATS`, which compiles the tile's kernels and is
+the planner's rule (`quant_prefill_int8_format`): MLX affine 4-, 5- and 8-bit in groups of 64
+(`af4g64`, `af5g64`, `af8g64`) and Q8_0. With int8 activations off (`--activations bf16`) every
+chunk runs the bf16 tiles,
 bit for bit, and the prefill arena holds no codes. `gguf_prefill_int8_quantize` writes each 64-input
 group of each row as int8 codes with its own scale, by the int8-activation rule
 (`kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
@@ -2042,6 +2048,29 @@ state (`--state-format bf16`), and with the split as a start makes it, once its
 runtime has prefilled a full chunk on the GPU alone, which must not be
 unavailable, and whose automatic context must be what the plan holds with the
 split it runs.
+
+### Neural Engine MoE split
+
+A sparse target's prefill can split its routed experts too
+(`runtime/ops/AneMoe.cpp`, `kernels/shared/ane_moe.metal`). Each block keeps
+`plan.experts` of its experts' int8 copies resident — the ones its route counts
+reach most, the counts a start reads from `ane::recall` under the split's
+calibration key (the blocks' formats, the Mac, macOS and the build) and adds
+its own marks to, so a server self-calibrates after its first request — and one
+program serves every block, its group `experts × capacity` packed rows, so that
+its evaluations report in order and one handoff's shared event orders each join
+against its own evaluation. A prefill command's application marks the
+residents' routes out of `selected` up to each expert's capacity (routes past
+it stay the GPU's), scales and packs their input rows into the ANE's int8
+surface, signals, and after the GPU's own expert passes waits and joins the
+ANE's rows into the expert outputs' region after the routes, which the plan
+sizes by `aneRows` (`MoeConfig`, `RuntimeArenas`). A command of more than one
+chunk does not split: a MoE target's prefill commands hold one, and a
+command's steps share the packed surfaces. The weights are requantized once at
+construction at a scale each group of 32 inputs (not a row): the graph
+multiplies each group's codes back before its matmul, which is what the
+requantization error halves to about 0.4%, and the input's per-row int8 is
+what the end-to-end difference from the GPU is made of.
 
 ## Host steps
 
