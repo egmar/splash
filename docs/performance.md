@@ -157,6 +157,12 @@ commands, 672 evaluations, 1914573 of 4504704 routes (42.5%)` — on this Mac an
 uncalibrated start takes 4.4% of the routes and the next one 42.5%, which is
 the difference the speedup is made of.
 
+While a server runs, `python -m dev.tools.ane_share` reads `/status` every 30
+seconds and prints one line a reading: what the interval added, the routes and
+those the split took, and their share — a prompt's own share while it is
+served (`--interval` seconds apart, `--count` readings, `--url` for another
+port).
+
 One command runs both sides and prints the comparison:
 `make benchmark-ane-compare MODEL=… LANGUAGE_ONLY=1 COMPARE_ARGS="--scenario short,partial"`
 runs the scenarios alone, with the split twice and alone again, and prints one
