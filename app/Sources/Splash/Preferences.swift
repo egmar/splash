@@ -642,6 +642,26 @@ extension LaunchOption {
             section: .requests, kind: .toggle(on: false),
             requires: [Requirement("Needs Neural Engine for long prompts on.") { $0["--disable-ane"] != "true" }]),
         LaunchOption(
+            flag: "--ane-moe-experts", title: "Experts per block",
+            help: "How many of each block’s most-routed experts the Neural Engine holds, 1 to 512; the server holds 8.",
+            section: .requests,
+            kind: .choice(standard: "Default", choices: [], custom: Value(prompt: "16", message: "A whole number, 1 to 512.",
+                                                                         parse: { text in
+                                                                             let value = text.trimmingCharacters(in: .whitespaces)
+                                                                             return Int(value).map { (1...512).contains($0) } == true ? value : nil
+                                                                         })),
+            requires: [Requirement("Needs Neural Engine for expert routing on.") { $0["--disable-ane-moe"] != "true" && $0["--disable-ane"] != "true" }]),
+        LaunchOption(
+            flag: "--ane-moe-capacity", title: "Rows per expert",
+            help: "How many packed rows each held expert takes: whole quanta of 32, 32 to 8,192; the server holds 1,024.",
+            section: .requests,
+            kind: .choice(standard: "Default", choices: [], custom: Value(prompt: "1024", message: "A whole number of 32s, 32 to 8,192.",
+                                                                         parse: { text in
+                                                                             let value = text.trimmingCharacters(in: .whitespaces)
+                                                                             return Int(value).map { $0 % 32 == 0 && (32...8192).contains($0) } == true ? value : nil
+                                                                         })),
+            requires: [Requirement("Needs Neural Engine for expert routing on.") { $0["--disable-ane-moe"] != "true" && $0["--disable-ane"] != "true" }]),
+        LaunchOption(
             flag: "--recalibrate-ane", title: "Recalibrate Neural Engine",
             help: "Measures again at each start how much of a long prompt the Neural Engine reads, which makes the start longer. Turn it on if long prompts read slower than they should, start the model once, then turn it off.",
             section: .requests, kind: .toggle(on: true),

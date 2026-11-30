@@ -40,15 +40,21 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", help="the GPU alone's OUTPUT-END.f32")
     parser.add_argument("candidate", help="the split's OUTPUT-END.f32")
-    parser.add_argument("--vocab", type=int, default=201024, help="the model's vocabulary size")
+    parser.add_argument(
+        "--vocab", type=int, default=201024, help="the model's vocabulary size"
+    )
     parser.add_argument("--max-mean-kl", type=float, help="fail past this mean KL")
-    parser.add_argument("--min-top1", type=float, help="fail below this top-1 agreement")
+    parser.add_argument(
+        "--min-top1", type=float, help="fail below this top-1 agreement"
+    )
     args = parser.parse_args(argv)
 
     reference = load(args.reference, args.vocab)
     candidate = load(args.candidate, args.vocab)
     if reference.shape != candidate.shape:
-        raise SystemExit(f"the dumps hold {reference.shape[0]} and {candidate.shape[0]} rows")
+        raise SystemExit(
+            f"the dumps hold {reference.shape[0]} and {candidate.shape[0]} rows"
+        )
 
     finite = np.isfinite(reference) & np.isfinite(candidate)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -57,9 +63,9 @@ def main(argv: list[str]) -> int:
         difference = np.where(finite, log_reference - log_candidate, 0.0)
         probability = np.where(finite, np.exp(log_reference), 0.0)
         kl = (probability * difference).sum(axis=1)
-    top1 = np.where(finite, reference, -np.inf).argmax(axis=1) == np.where(finite, candidate, -np.inf).argmax(
-        axis=1
-    )
+    top1 = np.where(finite, reference, -np.inf).argmax(axis=1) == np.where(
+        finite, candidate, -np.inf
+    ).argmax(axis=1)
     agreement = float(top1.mean())
     print(
         f"rows {kl.size}  mean KL {kl.mean():.3e}  median {np.median(kl):.3e}  "
@@ -68,7 +74,9 @@ def main(argv: list[str]) -> int:
     )
     failed = False
     if args.max_mean_kl is not None and kl.mean() > args.max_mean_kl:
-        print(f"mean KL {kl.mean():.3e} is past {args.max_mean_kl:.3e}", file=sys.stderr)
+        print(
+            f"mean KL {kl.mean():.3e} is past {args.max_mean_kl:.3e}", file=sys.stderr
+        )
         failed = True
     if args.min_top1 is not None and agreement < args.min_top1:
         print(f"top-1 {agreement:.1%} is below {args.min_top1:.1%}", file=sys.stderr)

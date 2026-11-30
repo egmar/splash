@@ -9,20 +9,30 @@ from pathlib import Path
 from dev.benchmarks import compare_ane
 
 
-def document(ane_bytes: int, context: int, prefill: tuple[int, int], decode: tuple[int, ...]) -> str:
+def document(
+    ane_bytes: int, context: int, prefill: tuple[int, int], decode: tuple[int, ...]
+) -> str:
     """What backend-benchmark prints, one line, as its reader takes it."""
-    return json.dumps({
-        "schema_version": 2,
-        "identity": {"device": "this Mac"},
-        "ane_ffn_bytes": ane_bytes,
-        "max_context_tokens": context,
-        "measurements": [
-            {"scenario": "short", "prompt_tokens": tokens, "prefill_gpu_ms": milliseconds,
-             "ttft_ms": milliseconds + 10, "cache_status": "miss"}
-            for tokens, milliseconds in zip((480, 2016), prefill)
-        ],
-        "warmup": {"decode_gpu_ms": list(decode)},
-    }, separators=(",", ":"))
+    return json.dumps(
+        {
+            "schema_version": 2,
+            "identity": {"device": "this Mac"},
+            "ane_ffn_bytes": ane_bytes,
+            "max_context_tokens": context,
+            "measurements": [
+                {
+                    "scenario": "short",
+                    "prompt_tokens": tokens,
+                    "prefill_gpu_ms": milliseconds,
+                    "ttft_ms": milliseconds + 10,
+                    "cache_status": "miss",
+                }
+                for tokens, milliseconds in zip((480, 2016), prefill)
+            ],
+            "warmup": {"decode_gpu_ms": list(decode)},
+        },
+        separators=(",", ":"),
+    )
 
 
 def canned(split_bytes: int) -> str:
@@ -58,11 +68,21 @@ class CompareAneTests(unittest.TestCase):
     def compare(self, benchmark: Path | None = None, *arguments: str) -> str:
         """The comparison's stdout over the canned benchmark."""
         output = io.StringIO()
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-            result = compare_ane.main([
-                str(self.root / "splash.metallib"), str(self.root / "model"),
-                "--scenario", "short", "--benchmark", str(benchmark or self.benchmark), *arguments,
-            ])
+        with (
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = compare_ane.main(
+                [
+                    str(self.root / "splash.metallib"),
+                    str(self.root / "model"),
+                    "--scenario",
+                    "short",
+                    "--benchmark",
+                    str(benchmark or self.benchmark),
+                    *arguments,
+                ]
+            )
         self.assertEqual(result, 0)
         return output.getvalue()
 
@@ -80,7 +100,11 @@ class CompareAneTests(unittest.TestCase):
 
     def test_the_json_is_printed_only_when_asked_for(self):
         self.assertNotIn('{"schema_version"', self.compare())
-        printed = [line for line in self.compare(None, "--json").splitlines() if line.startswith('{"schema_version"')]
+        printed = [
+            line
+            for line in self.compare(None, "--json").splitlines()
+            if line.startswith('{"schema_version"')
+        ]
         self.assertEqual(len(printed), 1)
         self.assertEqual(json.loads(printed[0])["ane_ffn_bytes"], 1686900000)
 

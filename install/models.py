@@ -545,7 +545,9 @@ def main(argv=None):
                     if others
                     else ""
                 )
-                raise ModelError(f"{args.model} is not installed in {args.models}{hint}")
+                raise ModelError(
+                    f"{args.model} is not installed in {args.models}{hint}"
+                )
             assembly.verify(selection.link, full=args.full)
             print(
                 f"Splash model {args.model} preflight passed "

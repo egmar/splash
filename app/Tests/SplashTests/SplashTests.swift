@@ -159,6 +159,8 @@ struct ServeSettingsTests {
             ["--announce-served-name", "Needs a served model name."],
             ["--max-image-pixels", "Needs the model’s vision (Text only off)."],
             ["--disable-ane-moe", "Needs Neural Engine for long prompts on."],
+            ["--ane-moe-experts", "Needs Neural Engine for expert routing on."],
+            ["--ane-moe-capacity", "Needs Neural Engine for expert routing on."],
             ["--recalibrate-ane", "Needs Neural Engine for long prompts on."],
         ])
         // Only what it lacks.

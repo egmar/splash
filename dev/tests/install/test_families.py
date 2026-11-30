@@ -15,7 +15,14 @@ ROOT = Path(__file__).resolve().parents[3]
 # The options of `splash serve` the models of each family cannot use, as the
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
-    "Qwen3.8-27B": {"--expert-memory", "--ple-memory", "--sparse-kv-memory"},
+    "Qwen3.8-27B": {
+        "--expert-memory",
+        "--ple-memory",
+        "--sparse-kv-memory",
+        "--disable-ane-moe",
+        "--ane-moe-experts",
+        "--ane-moe-capacity",
+    },
     "Qwen3.6-35B-A3B": {
         "--ple-memory",
         "--sparse-kv-memory",

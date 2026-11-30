@@ -519,22 +519,35 @@ class ScriptEntryTests(unittest.TestCase):
             models = root / "models"
             installed = models / ".selections" / "abc123"
             installed.mkdir(parents=True)
-            (installed / "model.json").write_text(json.dumps({"model": "someone/model:Q4_K_M"}))
+            (installed / "model.json").write_text(
+                json.dumps({"model": "someone/model:Q4_K_M"})
+            )
             result = subprocess.run(
                 [
                     sys.executable,
                     str(Path(installer.__file__).resolve()),
-                    "--models", str(models),
-                    "--model", "someone/model:Q4_K_M", "--language-only", "verify",
+                    "--models",
+                    str(models),
+                    "--model",
+                    "someone/model:Q4_K_M",
+                    "--language-only",
+                    "verify",
                 ],
-                env={"HOME": str(root / "home"), "HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(root / "hub")},
+                env={
+                    "HOME": str(root / "home"),
+                    "HF_HUB_OFFLINE": "1",
+                    "HF_HUB_CACHE": str(root / "hub"),
+                },
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 1, output)
-        self.assertIn(f"{installed} is, and a selection is its source options as well as its model", output)
+        self.assertIn(
+            f"{installed} is, and a selection is its source options as well as its model",
+            output,
+        )
 
     def test_installer_runs_as_a_script(self):
         # As the launcher and make run it: by path, from any working

@@ -1097,8 +1097,12 @@ def check_serve_arguments(parser, args):
         args.ane_moe_capacity % 32 or not 32 <= args.ane_moe_capacity <= 8192
     ):
         parser.error("--ane-moe-capacity takes whole quanta of 32 rows, 32 to 8,192")
-    if (args.ane_moe_experts is not None or args.ane_moe_capacity is not None) and args.disable_ane_moe:
-        parser.error("--ane-moe-experts and --ane-moe-capacity need the Neural Engine --disable-ane-moe turns off")
+    if (
+        args.ane_moe_experts is not None or args.ane_moe_capacity is not None
+    ) and args.disable_ane_moe:
+        parser.error(
+            "--ane-moe-experts and --ane-moe-capacity need the Neural Engine --disable-ane-moe turns off"
+        )
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
